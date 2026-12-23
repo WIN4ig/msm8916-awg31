@@ -79,6 +79,7 @@ jobs:
           path: |
             msm8916-openwrt/openwrt/dl
             msm8916-openwrt/openwrt/staging_dir/host
+            msm8916-openwrt/openwrt/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
           key: msm8916-awg31-${{ env.UPSTREAM_REF }}-${{ env.BOARD }}
           restore-keys: |
             msm8916-awg31-${{ env.UPSTREAM_REF }}-
@@ -108,17 +109,28 @@ jobs:
             echo "CONFIG_PACKAGE_luci-i18n-proto-amneziawg-ru=m"
           } >> "msm8916-openwrt/diffconfigs/${BOARD}"
 
-      - name: Build kernel (generates Module.symvers with release vermagic)
+      - name: Build tools, toolchain, and kernel (generates Module.symvers with release vermagic)
         working-directory: msm8916-openwrt
         run: |
           set -euo pipefail
+          # Generate .config first (same as ./build.sh build ufi003) and build tools + toolchain
+          cp "diffconfigs/${BOARD}" openwrt/.config
+          HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose -f devenv/docker-compose.yml up -d builder
+          HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose -f devenv/docker-compose.yml exec -T builder bash -lc "
+            cd /repo/openwrt
+            make defconfig
+            if [ ! -x staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc ] || [ ! -x staging_dir/host/bin/m4 ]; then
+              make -j\$(nproc) tools/install
+              make -j\$(nproc) toolchain/install
+            fi
+          "
           ./build.sh kernel "${BOARD}"
           echo "=== KERNEL CONFIG CHECK ==="
           grep -E "amneziawg|CONFIG_PACKAGE_kmod-wireguard" openwrt/.config | sort || true
+          echo "=== RELEASE .vermagic (expected: 9399ed7c28475ee3a4ba94c8b4c963ce) ==="
+          find openwrt/build_dir -name ".vermagic" -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \; || true
           echo "=== REFERENCE VERMAGIC (wireguard.ko) ==="
           find openwrt/build_dir -name "wireguard.ko" -exec sh -c 'echo "$1:"; strings "$1" | grep "^vermagic="' _ {} \; | head -n 10 || true
-          echo "=== RELEASE .vermagic ==="
-          find openwrt/build_dir -name ".vermagic" -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \; || true
 
       - name: Build AWG 3.1 packages (.apk)
         working-directory: msm8916-openwrt
