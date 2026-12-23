@@ -179,10 +179,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" dist/* --clobber
           else
-            gh release create "${RELEASE_TAG}" dist/* \
+            gh release create "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" dist/* \
               --title "AmneziaWG 3.1 for msm8916-openwrt ${RELEASE_TAG}" \
               --notes-file dist/BUILD_INFO.txt
           fi
