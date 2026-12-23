@@ -1,0 +1,176 @@
+name: Build AmneziaWG 3.1 for msm8916-openwrt
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-awg31.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Commit or tag of akbar-npj/msm8916-openwrt"
+        required: false
+        default: "dc1bb30c2d3d1f28d414f066e60735ac50fbaca9"
+        type: string
+      release_tag:
+        description: "GitHub Release tag for built APKs"
+        required: false
+        default: "v25.12.6-r10-awg3.1"
+        type: string
+      board:
+        description: "Board diffconfig (kernel config is shared across msm8916)"
+        required: false
+        default: "ufi003"
+        type: string
+      awg_ref:
+        description: "Branch or commit of Slava-Shchipunov/awg-openwrt"
+        required: false
+        default: "master"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      UPSTREAM_REF: ${{ inputs.upstream_ref || 'dc1bb30c2d3d1f28d414f066e60735ac50fbaca9' }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'v25.12.6-r10-awg3.1' }}
+      BOARD: ${{ inputs.board || 'ufi003' }}
+      AWG_REF: ${{ inputs.awg_ref || 'master' }}
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h /
+
+      - name: Checkout msm8916-openwrt at exact release commit
+        uses: actions/checkout@v4
+        with:
+          repository: akbar-npj/msm8916-openwrt
+          ref: ${{ inputs.upstream_ref || 'dc1bb30c2d3d1f28d414f066e60735ac50fbaca9' }}
+          path: msm8916-openwrt
+
+      - name: Checkout Slava-Shchipunov/awg-openwrt
+        uses: actions/checkout@v4
+        with:
+          repository: Slava-Shchipunov/awg-openwrt
+          ref: ${{ inputs.awg_ref || 'master' }}
+          path: awg-openwrt
+
+      - name: Show source versions
+        run: |
+          echo "msm8916-openwrt: $(cat msm8916-openwrt/version) @ $(git -C msm8916-openwrt rev-parse HEAD)"
+          echo "kmod-amneziawg:"
+          grep -E "^PKG_VERSION|^PKG_SOURCE_VERSION" awg-openwrt/kmod-amneziawg/Makefile
+          echo "amneziawg-tools:"
+          grep -E "^PKG_VERSION|^PKG_SOURCE_VERSION" awg-openwrt/amneziawg-tools/Makefile
+          echo "luci-proto-amneziawg:"
+          grep -E "^PKG_VERSION|^LUCI_DEPENDS" awg-openwrt/luci-proto-amneziawg/Makefile
+
+      - name: Cache OpenWrt dl & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            msm8916-openwrt/openwrt/dl
+            msm8916-openwrt/openwrt/staging_dir/host
+          key: msm8916-awg31-${{ env.UPSTREAM_REF }}-${{ env.BOARD }}
+          restore-keys: |
+            msm8916-awg31-${{ env.UPSTREAM_REF }}-
+            msm8916-awg31-
+
+      - name: Prepare OpenWrt builder & tree
+        working-directory: msm8916-openwrt
+        run: ./build.sh prepare
+
+      - name: Inject AWG 3.1 packages into openwrt/package/awg31
+        run: |
+          set -euo pipefail
+          DEST=msm8916-openwrt/openwrt/package/awg31
+          mkdir -p "$DEST"
+          cp -a awg-openwrt/kmod-amneziawg "$DEST/"
+          cp -a awg-openwrt/amneziawg-tools "$DEST/"
+          cp -a awg-openwrt/luci-proto-amneziawg "$DEST/"
+          rm -rf msm8916-openwrt/openwrt/tmp/.packageinfo msm8916-openwrt/openwrt/tmp/info
+          # Add package selections to board diffconfig without altering any CONFIG_KERNEL_* symbol
+          {
+            echo ""
+            echo "CONFIG_LUCI_LANG_ru=y"
+            echo "CONFIG_PACKAGE_kmod-amneziawg=m"
+            echo "CONFIG_PACKAGE_amneziawg-tools=m"
+            echo "CONFIG_PACKAGE_luci-proto-amneziawg=m"
+            echo "CONFIG_PACKAGE_luci-i18n-amneziawg-ru=m"
+            echo "CONFIG_PACKAGE_luci-i18n-proto-amneziawg-ru=m"
+          } >> "msm8916-openwrt/diffconfigs/${BOARD}"
+
+      - name: Build kernel (generates Module.symvers with release vermagic)
+        working-directory: msm8916-openwrt
+        run: |
+          set -euo pipefail
+          ./build.sh kernel "${BOARD}"
+          echo "=== KERNEL CONFIG CHECK ==="
+          grep -E "amneziawg|CONFIG_PACKAGE_kmod-wireguard" openwrt/.config | sort || true
+          echo "=== REFERENCE VERMAGIC (wireguard.ko) ==="
+          find openwrt/build_dir -name "wireguard.ko" -exec sh -c 'echo "$1:"; strings "$1" | grep "^vermagic="' _ {} \; | head -n 10 || true
+          echo "=== RELEASE .vermagic ==="
+          find openwrt/build_dir -name ".vermagic" -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \; || true
+
+      - name: Build AWG 3.1 packages (.apk)
+        working-directory: msm8916-openwrt
+        run: |
+          set -euo pipefail
+          ./build.sh package package/awg31/kmod-amneziawg
+          ./build.sh package package/awg31/amneziawg-tools
+          ./build.sh package package/awg31/luci-proto-amneziawg
+
+      - name: Collect APKs and verify vermagic
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find msm8916-openwrt/openwrt/bin -name "*amneziawg*.apk" -exec cp -v {} dist/ \;
+          ls -la dist/
+          echo "=== BUILT amneziawg.ko VERMAGIC ==="
+          find msm8916-openwrt/openwrt/build_dir -name "amneziawg.ko" -exec sh -c 'echo "$1:"; strings "$1" | grep "^vermagic="' _ {} \; || true
+          echo "=== KERNEL VERMAGIC SUMMARY ==="
+          {
+            echo "Upstream: akbar-npj/msm8916-openwrt @ ${UPSTREAM_REF} (${BOARD})"
+            echo "AWG source: Slava-Shchipunov/awg-openwrt @ ${AWG_REF}"
+            echo ""
+            echo "vermagic files:"
+            find msm8916-openwrt/openwrt/build_dir -name ".vermagic" -exec sh -c 'echo "  $1: $(cat "$1")"' _ {} \; || true
+            echo ""
+            echo "amneziawg.ko vermagic:"
+            find msm8916-openwrt/openwrt/build_dir -name "amneziawg.ko" -exec sh -c 'strings "$1" | grep "^vermagic="' _ {} \; | sort -u || true
+            echo ""
+            echo "wireguard.ko vermagic:"
+            find msm8916-openwrt/openwrt/build_dir -name "wireguard.ko" -exec sh -c 'strings "$1" | grep "^vermagic="' _ {} \; | sort -u || true
+            echo ""
+            echo "sha256sums:"
+            (cd dist && sha256sum *.apk)
+          } > dist/BUILD_INFO.txt
+          cat dist/BUILD_INFO.txt
+          [ -n "$(ls -A dist/*.apk 2>/dev/null)" ] || { echo "::error::No amneziawg .apk files produced!"; exit 1; }
+
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: awg31-${{ env.RELEASE_TAG }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" dist/* \
+              --title "AmneziaWG 3.1 for msm8916-openwrt ${RELEASE_TAG}" \
+              --notes-file dist/BUILD_INFO.txt
+          fi
